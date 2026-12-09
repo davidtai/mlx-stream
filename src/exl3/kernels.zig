@@ -9,6 +9,7 @@ const std = @import("std");
 const mlx = @import("sdk").mlx;
 const bo = @import("../build_flags.zig");
 const kset = @import("../sdk_ext/kernel_set.zig");
+const m4_texts = @import("m4_texts.zig");
 /// The registry's self-check plan (`sdk_ext.kernels.KernelSet(R)` runs it at each consumer's accept).
 pub const selfcheck = @import("selfcheck.zig");
 
@@ -566,6 +567,15 @@ pub const Registry = struct {
     /// Builds every kernel's mlx object on `stream`, once. Only the guarded path binds:
     /// the objects reach Metal at their first launch.
     pub fn bind(self: *const Registry, stream: mlx.mlx_stream, diag: ?*Diag) Refusal!Bound {
+        return self.bindSelected(stream, false, diag);
+    }
+
+    pub fn bindM4Max(self: *const Registry, stream: mlx.mlx_stream, diag: ?*Diag) !Bound {
+        if (!streamIsM4Max(stream)) return error.UnverifiedM4PrefillLayout;
+        return self.bindSelected(stream, true, diag);
+    }
+
+    fn bindSelected(self: *const Registry, stream: mlx.mlx_stream, m4: bool, diag: ?*Diag) Refusal!Bound {
         if (!mlx.streamIsGpu(stream)) return refuse(diag, error.NotGpuStream, "exl3 kernels: bind needs a GPU stream", .{});
         var b: Bound = .{ .reg = self, .stream = stream, .kernels = @splat(.{}) };
         errdefer b.deinit();
@@ -574,12 +584,62 @@ pub const Registry = struct {
             var out_names: [max_outputs][*:0]const u8 = undefined;
             for (e.inputs, 0..) |arg, n| in_names[n] = arg.name.ptr;
             for (e.outputs, 0..) |arg, n| out_names[n] = arg.name.ptr;
-            b.kernels[i] = kset.newKernel(e.mlx_name.ptr, in_names[0..e.inputs.len], out_names[0..e.outputs.len], e.source.ptr, self.header(e).ptr, e.ensure_row_contiguous) orelse
+            const body = bindingTexts(self, e, m4);
+            b.kernels[i] = kset.newKernel(e.mlx_name.ptr, in_names[0..e.inputs.len], out_names[0..e.outputs.len], body.source.ptr, body.header.ptr, e.ensure_row_contiguous) orelse
                 return refuse(diag, error.KernelCreateFailed, "exl3 kernels: mlx_fast_metal_kernel_new({t}) failed", .{e.kernel});
         }
         return b;
     }
 };
+
+fn bindingTexts(reg: *const Registry, e: *const Entry, use_m4: bool) m4_texts.Texts {
+    if (use_m4) {
+        if (m4_texts.choose(e.kernel)) |text| return text;
+    }
+    return .{ .source = e.source, .header = reg.header(e) };
+}
+
+fn verifiedM4Architecture(arch: []const u8) bool {
+    // Deliberately no prefix match: G16 variants other than this tested geometry remain unsupported.
+    return std.mem.eql(u8, arch, "applegpu_g16s");
+}
+
+pub fn streamIsM4Max(s: mlx.mlx_stream) bool {
+    var dev: mlx.mlx_device = .{};
+    if (mlx.mlx_stream_get_device(&dev, s) != 0) return false;
+    defer _ = mlx.mlx_device_free(dev);
+    var kind: mlx.mlx_device_type = .cpu;
+    if (mlx.mlx_device_get_type(&kind, dev) != 0 or kind != .gpu) return false;
+    var info = mlx.mlx_device_info_new();
+    defer _ = mlx.mlx_device_info_free(info);
+    if (mlx.mlx_device_info_get(&info, dev) != 0) return false;
+    var cstr: [*:0]const u8 = undefined;
+    if (mlx.mlx_device_info_get_string(&cstr, info, "architecture") != 0) return false;
+    return verifiedM4Architecture(std.mem.span(cstr));
+}
+
+test "dsv41 DIG-X prefill: M4 exact architecture and unchanged upstream text selection" {
+    try std.testing.expect(verifiedM4Architecture("applegpu_g16s"));
+    for ([_][]const u8{ "", "applegpu_g16", "applegpu_g16g", "applegpu_g17s", "applegpu_g16s_fake" }) |a| {
+        try std.testing.expect(!verifiedM4Architecture(a));
+    }
+    var diag: Diag = .{};
+    var reg = try Registry.init(std.testing.allocator, &embedded, manifest_sha256, &diag);
+    defer reg.deinit();
+    var changed: usize = 0;
+    for (&reg.entries) |*e| {
+        const original = bindingTexts(&reg, e, false);
+        try std.testing.expect(original.source.ptr == e.source.ptr);
+        try std.testing.expect(original.header.ptr == reg.header(e).ptr);
+        const alt = bindingTexts(&reg, e, true);
+        if (alt.source.ptr != original.source.ptr) changed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 32), changed);
+    for ([_]Kernel{ .q3_ph_flash_cmp, .q3_ph_qkrope_cmp_bf16mma, .q3_ph_pvrope_cmp_bf16mma }) |k| {
+        const e = reg.get(k);
+        try std.testing.expect(bindingTexts(&reg, e, true).source.ptr == e.source.ptr);
+    }
+}
 
 /// One launch's mlx config (output shapes and dtypes, grid, threadgroup, template arguments),
 /// built once (`Bound.prepare`) and handed to every launch at that geometry (`applyPrepared`).
@@ -1621,4 +1681,68 @@ test "dsv41 kernels: the host decode reads each weight's 16-bit state bit by bit
     // The codebook at its ends: state 0 and state 0xFFFF decode as exllamav3's hfma of (1024 + byte sum).
     try testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(1024.0 * @as(f64, @as(f16, @bitCast(@as(u16, 0x1EEE)))) + @as(f64, @as(f16, @bitCast(@as(u16, 0xC931)))))))), mul1Decode(0));
     try testing.expect(std.math.isFinite(@as(f16, @bitCast(mul1Decode(0xFFFF)))));
+}
+
+test "dsv41 DIG-X prefill: dispatched M4 Max device texts pass without model weights" {
+    _ = std.c.getenv("DSV41_M4_LAYOUT_GPU") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    mlx.installErrorHandler();
+    const stream = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(stream);
+    if (!streamIsM4Max(stream)) return error.SkipZigTest;
+    var diag: Diag = .{};
+    var reg = try Registry.init(a, &embedded, manifest_sha256, &diag);
+    defer reg.deinit();
+    var native = try reg.bindM4Max(stream, &diag);
+    defer native.deinit();
+    var upstream = try reg.bind(stream, &diag);
+    defer upstream.deinit();
+    const canary: []const Kernel = &.{.dsv41_prefill_dig_gemm_5120x2304_gu_xmul1hk3_m128};
+    {
+        var old: selfcheck.Report = .{};
+        defer old.deinit(a);
+        try selfcheck.runSubset(a, &reg, &upstream, canary, .full, &old);
+        try std.testing.expectError(error.SelfCheckFailed, selfcheck.judge(&old, &diag));
+    }
+    const candidates: []const Kernel = &.{
+        .q3_prefill_dig_gemm_5120x2304_gu_xmul1hk3,
+        .q3_prefill_dig_gemm_2304x5120_xmul1hk3,
+        .q3_ph_index_score,
+        .q3_ph_qkvec_win,
+        .q3_ph_qkvec_win__kvf32,
+        .q3_ph_qkvec_win__qf32,
+        .q3_ph_qkvec_win__qf32_kvf32,
+        .q3_ph_qkvec_cmp,
+        .q3_ph_qkvec_cmp__kvbf16,
+        .q3_ph_qkvec_cmp__qf32,
+        .q3_ph_pvvec_win,
+        .q3_ph_pvvec_win__kvf32,
+        .q3_ph_pvvec_cmp,
+        .q3_ph_pvvec_cmp__kvbf16,
+        .q3_ph_qkrope_win,
+        .q3_ph_qkrope_win__kvf32,
+        .q3_ph_qkrope_win__qf32,
+        .q3_ph_qkrope_win__qf32_kvf32,
+        .q3_ph_qkrope_cmp,
+        .q3_ph_qkrope_cmp__kvbf16,
+        .q3_ph_qkrope_cmp__qf32,
+        .q3_ph_pvrope_win,
+        .q3_ph_pvrope_win__kvf32,
+        .q3_ph_pvrope_cmp,
+        .q3_ph_pvrope_cmp__kvbf16,
+        .dsv41_prefill_dig_gemm_5120x2304_gu_xmul1hk3_m128,
+        .dsv41_prefill_dig_gemm_5120x2304_gu_xmul1hk3_m128lut,
+        .dsv41_prefill_dig_gemm_2304x5120_xmul1hk3_m128,
+        .dsv41_prefill_dig_gemm_2304x5120_xmul1hk3_m128w1,
+        .dsv41_prefill_dig_gemm_5120x2304_gu_xmul1hk2_m128,
+        .dsv41_prefill_dig_gemm_2304x5120_xmul1hk2_m128,
+        .dsv41_prefill_dig_gemm_2304x5120_xmul1hk2_m128w1,
+    };
+    var report: selfcheck.Report = .{};
+    defer report.deinit(a);
+    try selfcheck.runSubset(a, &reg, &native, candidates, .full, &report);
+    const lines = try report.writeJsonLines(a);
+    defer a.free(lines);
+    std.debug.print("{s}", .{lines});
+    try selfcheck.judge(&report, &diag);
 }
