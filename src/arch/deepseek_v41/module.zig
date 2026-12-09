@@ -638,7 +638,7 @@ pub const Module = struct {
             return e;
         };
         claimBank(gpa, io, dir, &diag) catch |e| return refused(e, &diag);
-        try self.acceptKernels(gpa, &c0, s, &diag);
+        try self.acceptKernels(gpa, &c0, s, config.numeric_tier orelse .served, &diag);
         // The box the admission fits (`host`, read once by the host at load): its static GPU ceiling (Metal's working
         // set, or `--memory-ceiling-gb` / MLX_SERVE_GPU_CEILING_MB; a harness states its window's ceiling the same
         // way); the fill's target lands the wired margin (`--wired-margin-gib`) under it, and the bill (which reads
@@ -1154,10 +1154,18 @@ pub const Module = struct {
     }
 
     /// The kernel set, its launcher, then the quant and the trunk routes' acceptance (C2).
-    fn acceptKernels(self: *Module, gpa: std.mem.Allocator, c: *const v41.Config, s: mlx.mlx_stream, diag: *arm_mod.Diag) !void {
+    fn acceptKernels(self: *Module, gpa: std.mem.Allocator, c: *const v41.Config, s: mlx.mlx_stream, tier: settings.NumericTier, diag: *arm_mod.Diag) !void {
         var kd: xk.Diag = .{};
         self.set = kernel_set.Set.init(gpa, .{ .device = .{ .stream = s } }, &kd) catch |e| return refuse(diag, e, "kernels: {s}", .{kd.message()});
         errdefer self.set.deinit();
+        {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            checkServedPrefill(scratch.allocator(), self.set, tier, &kd) catch |e| switch (e) {
+                error.SelfCheckFailed => return refuse(diag, e, "DIG-X prefill: {s}; stock alternative: numeric_tier=stock, layer_major_prefill=false", .{kd.message()}),
+                else => return e,
+            };
+        }
         self.set.install(G, &self.g);
         errdefer kernel_set.Set.uninstall(G, &self.g);
         self.exl3 = xq.accept(G, gpa, &self.g, .{ .kernels = self.set.ref() }, .{
@@ -1900,6 +1908,36 @@ pub const Module = struct {
         }
     }
 };
+
+// Compiling and launching these texts does not establish their lane layout. Check the
+// served tier against the independent numeric reference before accepting a model (#34).
+const served_prefill_canaries: []const xk.Kernel = &.{
+    .dsv41_prefill_dig_gemm_5120x2304_gu_xmul1hk2_m128,
+    .dsv41_prefill_dig_gemm_5120x2304_gu_xmul1hk3_m128,
+};
+
+fn checkServedPrefill(gpa: std.mem.Allocator, set: *const kernel_set.Set, tier: settings.NumericTier, diag: *xk.Diag) !void {
+    if (tier == .stock) return;
+    var report: selfcheck.Report = .{};
+    defer report.deinit(gpa);
+    try set.selfCheck(gpa, served_prefill_canaries, .full, &report, diag);
+}
+
+test "dsv41 DIG-X prefill: served checks numerical layout, stock skips the wide kernels" {
+    const a = std.testing.allocator;
+    var diag: xk.Diag = .{};
+    for (served_prefill_canaries) |kernel| {
+        const bad = try kernel_set.Set.init(a, .{ .device = .{ .stub = .{ .fail = .{ .kernel = kernel, .check = .f64 } } } }, &diag);
+        defer bad.deinit();
+        try std.testing.expectError(error.SelfCheckFailed, checkServedPrefill(a, bad, .served, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), @tagName(kernel)) != null);
+        try checkServedPrefill(a, bad, .stock, &diag);
+    }
+
+    const good = try kernel_set.Set.init(a, .{ .device = .{ .stub = .{} } }, &diag);
+    defer good.deinit();
+    try checkServedPrefill(a, good, .served, &diag);
+}
 
 /// The `layer_major_prefill` setting, checked before anything is built. K16 batches each layer's
 /// routed call across chunks (the wide lane): the stock tier's prompt forwards are decode-width.

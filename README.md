@@ -205,6 +205,12 @@ and memory bill come
 from the tier defaults and the model settings (`model-settings.json`: `numeric_tier`, `ctx_size`, `expert_event_gates`,
 `layer_major_prefill`, `expert_wide_*`, `embedding_host_rows`), never from the environment.
 
+The default `served` tier checks two representative DIG-X prefill GEMMs against an independent numeric
+reference on the selected GPU. If it refuses the GPU at startup (e.g. an incompatible
+Metal fragment layout, [#34](https://github.com/davidtai/mlx-stream/issues/34)), set
+`"numeric_tier": "stock"` and `"layer_major_prefill": false` in `model-settings.json`.
+The stock tier uses slower decode-width prompt chunks instead of the wide DIG-X path.
+
 DeepSeek-V4.1's residency settings (`model-settings.json`; a bad value is refused by name at the load):
 
 | key | values | default |
