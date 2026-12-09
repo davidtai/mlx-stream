@@ -46,6 +46,7 @@ pub const Config = struct {
     expert_event_gates: ?bool = null,
     /// The numerics, chosen at construction (null = served).
     numeric_tier: ?NumericTier = null,
+    experimental_m4_max_prefill: ?bool = null,
     /// The prompt pass layer by layer (null = the tier's default).
     layer_major_prefill: ?bool = null,
     /// The longest request the served module admits (prompt tokens; null: the standard request's, `fill_prompt_tokens`).
@@ -128,7 +129,7 @@ pub const Config = struct {
             else => return,
         };
         var any = false;
-        inline for (.{ "expert_event_gates", "layer_major_prefill", "expert_wide_feed", "expert_wide_seed", "expert_wide_hot_first", "embedding_host_rows", "kv16_oproj_bf16", "kv16_hcpost", "prefill_shared_mid", "prefill_attn_fused", "prefill_attn_bf16mma", "decode_stack4", "kv16_expert_bf16", "expert_prompt_overlap", "expert_prompt_stage" }) |key| {
+        inline for (.{ "experimental_m4_max_prefill", "expert_event_gates", "layer_major_prefill", "expert_wide_feed", "expert_wide_seed", "expert_wide_hot_first", "embedding_host_rows", "kv16_oproj_bf16", "kv16_hcpost", "prefill_shared_mid", "prefill_attn_fused", "prefill_attn_bf16mma", "decode_stack4", "kv16_expert_bf16", "expert_prompt_overlap", "expert_prompt_stage" }) |key| {
             if (obj.get(key)) |v| if (v == .bool) {
                 @field(c, key) = v.bool;
                 any = true;

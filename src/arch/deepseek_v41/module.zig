@@ -604,7 +604,17 @@ pub const Module = struct {
     }
 
     /// `init` with a harness's route overrides (the served path passes none).
-    pub fn initWith(gpa: std.mem.Allocator, io: std.Io, config: *const settings.Config, weights: *sdk.Weights, s: mlx.mlx_stream, host: Host, ov: RouteOverrides) !*Module {
+    pub fn initWith(gpa: std.mem.Allocator, io: std.Io, requested: *const settings.Config, weights: *sdk.Weights, s: mlx.mlx_stream, host: Host, overrides: RouteOverrides) !*Module {
+        const use_m4 = try m4Prefill(requested, overrides, if (requested.experimental_m4_max_prefill == true and requested.numeric_tier != .stock) xk.streamIsM4Max(s) else false);
+        var effective = requested.*;
+        var ov = overrides;
+        if (use_m4) {
+            effective.kv16_hcpost = false;
+            ov.prefill_hcpost = false;
+            ov.prefill_oproj = false;
+            ov.verify = true;
+        }
+        const config = &effective;
         try checkCtxSize(config);
         try config.tally.check("deepseek_v41");
         try config.checkResidency();
@@ -638,7 +648,7 @@ pub const Module = struct {
             return e;
         };
         claimBank(gpa, io, dir, &diag) catch |e| return refused(e, &diag);
-        try self.acceptKernels(gpa, &c0, s, config.numeric_tier orelse .served, &diag);
+        try self.acceptKernels(gpa, &c0, s, config.numeric_tier orelse .served, use_m4, &diag);
         // The box the admission fits (`host`, read once by the host at load): its static GPU ceiling (Metal's working
         // set, or `--memory-ceiling-gb` / MLX_SERVE_GPU_CEILING_MB; a harness states its window's ceiling the same
         // way); the fill's target lands the wired margin (`--wired-margin-gib`) under it, and the bill (which reads
@@ -1154,10 +1164,15 @@ pub const Module = struct {
     }
 
     /// The kernel set, its launcher, then the quant and the trunk routes' acceptance (C2).
-    fn acceptKernels(self: *Module, gpa: std.mem.Allocator, c: *const v41.Config, s: mlx.mlx_stream, tier: settings.NumericTier, diag: *arm_mod.Diag) !void {
+    fn acceptKernels(self: *Module, gpa: std.mem.Allocator, c: *const v41.Config, s: mlx.mlx_stream, tier: settings.NumericTier, m4: bool, diag: *arm_mod.Diag) !void {
         var kd: xk.Diag = .{};
         self.set = kernel_set.Set.init(gpa, .{ .device = .{ .stream = s } }, &kd) catch |e| return refuse(diag, e, "kernels: {s}", .{kd.message()});
         errdefer self.set.deinit();
+        if (m4) {
+            const bound = self.set.reg.bindM4Max(s, &kd) catch |e| return refuse(diag, e, "M4 Max DIG-X binding: {s}", .{kd.message()});
+            self.set.bound.deinit();
+            self.set.bound = bound;
+        }
         {
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
@@ -1908,6 +1923,28 @@ pub const Module = struct {
         }
     }
 };
+
+fn m4Prefill(config: *const settings.Config, ov: RouteOverrides, verified_gpu: bool) !bool {
+    if (config.numeric_tier == .stock or config.experimental_m4_max_prefill != true) return false;
+    if (!verified_gpu) return error.UnverifiedM4PrefillLayout;
+    if ((ov.prefill_attn_fused orelse config.prefill_attn_fused orelse false) or
+        (ov.prefill_attn_bf16mma orelse config.prefill_attn_bf16mma orelse false) or
+        config.kv16_hcpost == true or ov.prefill_hcpost == true or ov.prefill_oproj == true)
+        return error.UnverifiedM4PrefillRoute;
+    return true;
+}
+
+test "dsv41 DIG-X prefill: stock bypasses overlay and M4 opt-in rejects unverified routes" {
+    std.mem.doNotOptimizeAway(&Module.initWith);
+    const t = std.testing;
+    try t.expect(!try m4Prefill(&.{}, .{}, true));
+    try t.expect(!try m4Prefill(&.{ .experimental_m4_max_prefill = true, .numeric_tier = .stock }, .{}, false));
+    try t.expectError(error.UnverifiedM4PrefillLayout, m4Prefill(&.{ .experimental_m4_max_prefill = true }, .{}, false));
+    try t.expect(try m4Prefill(&.{ .experimental_m4_max_prefill = true }, .{}, true));
+    try t.expectError(error.UnverifiedM4PrefillRoute, m4Prefill(&.{ .experimental_m4_max_prefill = true, .prefill_attn_fused = true }, .{}, true));
+    try t.expectError(error.UnverifiedM4PrefillRoute, m4Prefill(&.{ .experimental_m4_max_prefill = true }, .{ .prefill_attn_bf16mma = true }, true));
+    try t.expectError(error.UnverifiedM4PrefillRoute, m4Prefill(&.{ .experimental_m4_max_prefill = true, .kv16_hcpost = true }, .{}, true));
+}
 
 // Compiling and launching these texts does not establish their lane layout. Check the
 // served tier against the independent numeric reference before accepting a model (#34).
